@@ -1,10 +1,20 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Use this container to achieve a glass effect at the window level.
 /// Modifying `NSThemeFrame` can sometimes be unpredictable.
 class TerminalViewContainer: NSView {
     private let terminalView: NSView
+
+    /// Transparent bottom-left tab switcher (only shown when the window has multiple tabs).
+    private let tabSwitcherModel = TabSwitcherModel()
+    private var tabSwitcherView: NSHostingView<TabSwitcherOverlayView>?
+    private var tabSwitcherCancellable: AnyCancellable?
+
+    /// The terminal's bottom edge. It is raised by the tab switcher's height while the
+    /// switcher is showing so terminal output never ends up underneath the tab pills.
+    private var terminalBottomConstraint: NSLayoutConstraint?
 
     /// Background color applied with glass effect
     private(set) var glassEffectView: NSView?
@@ -55,10 +65,12 @@ class TerminalViewContainer: NSView {
     private func setup() {
         addSubview(terminalView)
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        let bottom = terminalView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        terminalBottomConstraint = bottom
         NSLayoutConstraint.activate([
             terminalView.topAnchor.constraint(equalTo: topAnchor),
             terminalView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            terminalView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bottom,
             terminalView.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
     }
@@ -67,6 +79,38 @@ class TerminalViewContainer: NSView {
         super.viewDidMoveToWindow()
         updateGlassEffectIfNeeded()
         updateGlassEffectTopInsetIfNeeded()
+        installTabSwitcherIfNeeded()
+    }
+
+    private func installTabSwitcherIfNeeded() {
+        // Only regular terminal windows have tabs (not the quick terminal).
+        guard let window, window is TerminalWindow else { return }
+        tabSwitcherModel.attach(to: window)
+        guard tabSwitcherView == nil else { return }
+
+        // Pin only to the bottom-left so the hosting view sizes to its content and
+        // the rest of the window keeps receiving mouse events.
+        let host = NSHostingView(rootView: TabSwitcherOverlayView(model: tabSwitcherModel))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.sizingOptions = [.intrinsicContentSize]
+        addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            host.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        tabSwitcherView = host
+
+        // Renaming or adding a tab changes the strip's width, so make sure the hosting
+        // view re-measures instead of keeping the size from the previous title.
+        tabSwitcherCancellable = tabSwitcherModel.$items
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] items in
+                self?.tabSwitcherView?.invalidateIntrinsicContentSize()
+                // Reserve room below the terminal for the tab strip while it is showing.
+                let inset = items.count > 1 ? TabSwitcherOverlayView.stripHeight : 0
+                self?.terminalBottomConstraint?.constant = -inset
+                self?.needsLayout = true
+            }
     }
 
     override func layout() {

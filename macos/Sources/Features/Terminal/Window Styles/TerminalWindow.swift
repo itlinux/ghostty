@@ -386,6 +386,20 @@ class TerminalWindow: NSWindow {
 
     // MARK: Title Text
 
+    /// "Show/Hide Tab Bar" from the View menu. The tab switcher replaces the native tab
+    /// bar, so this records whether to show it and the tab switcher applies it.
+    override func toggleTabBar(_ sender: Any?) {
+        TabSwitcherModel.showsNativeTabBar.toggle()
+    }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleTabBar(_:)) {
+            item.title = TabSwitcherModel.showsNativeTabBar ? "Hide Tab Bar" : "Show Tab Bar"
+            return (tabGroup?.windows.count ?? 0) > 1
+        }
+        return super.validateMenuItem(item)
+    }
+
     override var title: String {
         didSet {
             // Whenever we change the window title we must also update our
