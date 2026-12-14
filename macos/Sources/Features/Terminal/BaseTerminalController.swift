@@ -91,6 +91,11 @@ class BaseTerminalController: NSWindowController,
     /// Track whether background is forced opaque (true) or using config transparency (false)
     var isBackgroundOpaque: Bool = false
 
+    /// Double-tap Control detection (toggles the multiplexer's bars via Alt+b).
+    private var ctrlDownAt: Date?
+    private var ctrlLastTapAt: Date?
+    private var ctrlDirty = false
+
     /// The cancellables related to our focused surface.
     private var focusedSurfaceCancellables: Set<AnyCancellable> = []
 
@@ -225,7 +230,7 @@ class BaseTerminalController: NSWindowController,
         // Listen for local events that we need to know of outside of
         // single surface handlers.
         self.eventMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.flagsChanged]
+            matching: [.flagsChanged, .keyDown]
         ) { [weak self] event in self?.localEventHandler(event) }
     }
 
@@ -846,12 +851,52 @@ class BaseTerminalController: NSWindowController,
     // MARK: Local Events
 
     private func localEventHandler(_ event: NSEvent) -> NSEvent? {
-        return switch event.type {
+        switch event.type {
         case .flagsChanged:
-            localEventFlagsChanged(event)
+            detectDoubleControl(event)
+            return localEventFlagsChanged(event)
+
+        case .keyDown:
+            // Any real key press invalidates an in-progress Control tap.
+            ctrlDirty = true
+            ctrlLastTapAt = nil
+            return event
 
         default:
-            event
+            return event
+        }
+    }
+
+    /// A double tap of the Control key (no other key or modifier involved)
+    /// sends Alt+b to the focused surface. The multiplexer (zellij) binds that
+    /// to toggling its tab/status bars.
+    private func detectDoubleControl(_ event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let now = Date()
+        if flags == [.control] {
+            if ctrlDownAt == nil {
+                ctrlDownAt = now
+                ctrlDirty = false
+            }
+        } else if flags.isEmpty, let down = ctrlDownAt {
+            ctrlDownAt = nil
+            guard !ctrlDirty, now.timeIntervalSince(down) < 0.25 else {
+                ctrlLastTapAt = nil
+                return
+            }
+            if let last = ctrlLastTapAt, now.timeIntervalSince(last) < 0.5 {
+                ctrlLastTapAt = nil
+                // Only the key window's controller acts.
+                guard window?.isKeyWindow == true,
+                      let model = focusedSurface?.surfaceModel else { return }
+                model.sendKeyEvent(.init(key: .b, action: .press, mods: .alt, unshiftedCodepoint: 98))
+                model.sendKeyEvent(.init(key: .b, action: .release, mods: .alt, unshiftedCodepoint: 98))
+            } else {
+                ctrlLastTapAt = now
+            }
+        } else {
+            ctrlDownAt = nil
+            ctrlLastTapAt = nil
         }
     }
 
