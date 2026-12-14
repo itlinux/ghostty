@@ -16,6 +16,13 @@ class TerminalViewContainer: NSView {
     /// switcher is showing so terminal output never ends up underneath the tab pills.
     private var terminalBottomConstraint: NSLayoutConstraint?
 
+    /// Left sessions sidebar (this window's tabs plus detached Zellij sessions). Shown or
+    /// hidden with Cmd+Option+S; the terminal and the tab pills shift right to make room.
+    private var sidebarView: NSHostingView<SessionSidebarView>?
+    private var terminalLeadingConstraint: NSLayoutConstraint?
+    private var tabSwitcherLeadingConstraint: NSLayoutConstraint?
+    private var sidebarCancellables = Set<AnyCancellable>()
+
     /// Background color applied with glass effect
     private(set) var glassEffectView: NSView?
     private var derivedConfig: DerivedConfig?
@@ -67,9 +74,11 @@ class TerminalViewContainer: NSView {
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         let bottom = terminalView.bottomAnchor.constraint(equalTo: bottomAnchor)
         terminalBottomConstraint = bottom
+        let leading = terminalView.leadingAnchor.constraint(equalTo: leadingAnchor)
+        terminalLeadingConstraint = leading
         NSLayoutConstraint.activate([
             terminalView.topAnchor.constraint(equalTo: topAnchor),
-            terminalView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            leading,
             bottom,
             terminalView.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
@@ -94,11 +103,14 @@ class TerminalViewContainer: NSView {
         host.translatesAutoresizingMaskIntoConstraints = false
         host.sizingOptions = [.intrinsicContentSize]
         addSubview(host)
+        let hostLeading = host.leadingAnchor.constraint(equalTo: leadingAnchor)
+        tabSwitcherLeadingConstraint = hostLeading
         NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hostLeading,
             host.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         tabSwitcherView = host
+        installSidebar()
 
         // Renaming or adding a tab changes the strip's width, so make sure the hosting
         // view re-measures instead of keeping the size from the previous title.
@@ -111,6 +123,66 @@ class TerminalViewContainer: NSView {
                 self?.terminalBottomConstraint?.constant = -inset
                 self?.needsLayout = true
             }
+    }
+
+    // MARK: Sessions sidebar
+
+    private func installSidebar() {
+        guard sidebarView == nil else { return }
+        SessionSidebarModel.installMenuItemIfNeeded()
+
+        let sidebar = SessionSidebarModel.shared
+        let host = NSHostingView(rootView: SessionSidebarView(
+            tabs: tabSwitcherModel,
+            sidebar: sidebar,
+            onReopen: { [weak self] name in self?.reopenSession(name) }
+        ))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: leadingAnchor),
+            host.topAnchor.constraint(equalTo: topAnchor),
+            host.bottomAnchor.constraint(equalTo: bottomAnchor),
+            host.widthAnchor.constraint(equalToConstant: SessionSidebarModel.width),
+        ])
+        sidebarView = host
+
+        sidebar.$isVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in self?.applySidebarVisibility(visible) }
+            .store(in: &sidebarCancellables)
+
+        // Tell the sidebar which tabs this window has, so sessions that belong to an open
+        // tab never show up as detached.
+        tabSwitcherModel.$allItems
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] items in
+                guard let self else { return }
+                sidebar.updateTabs(items.compactMap(\.surfaceID), from: self)
+            }
+            .store(in: &sidebarCancellables)
+    }
+
+    private func applySidebarVisibility(_ visible: Bool) {
+        let inset = visible ? SessionSidebarModel.width : 0
+        sidebarView?.isHidden = !visible
+        terminalLeadingConstraint?.constant = inset
+        tabSwitcherLeadingConstraint?.constant = inset
+        needsLayout = true
+    }
+
+    /// Open a detached Zellij session in a new tab of this window. The launch script reads
+    /// ZELLIJ_ATTACH_SESSION and attaches that session instead of creating a new one.
+    private func reopenSession(_ name: String) {
+        guard let window,
+              let controller = window.windowController as? BaseTerminalController else { return }
+        var config = Ghostty.SurfaceConfiguration()
+        config.environmentVariables["ZELLIJ_ATTACH_SESSION"] = name
+        _ = TerminalController.newTab(controller.ghostty, from: window, withBaseConfig: config)
+    }
+
+    deinit {
+        SessionSidebarModel.shared.removeOwner(self)
     }
 
     override func layout() {
